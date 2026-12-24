@@ -1,0 +1,593 @@
+diff --git a/include/xgboost/tree_updater.h b/include/xgboost/tree_updater.h
+index 477c8e4..8cad1cf 100644
+--- a/include/xgboost/tree_updater.h
++++ b/include/xgboost/tree_updater.h
+@@ -75,6 +75,13 @@ class TreeUpdater : public Configurable {
+                       DMatrix* data, common::Span<HostDeviceVector<bst_node_t>> out_position,
+                       const std::vector<RegTree*>& out_trees) = 0;
+ 
++  virtual void UpdateWithLookahead(tree::TrainParam const*, linalg::Matrix<GradientPair>*,
++                                   DMatrix*, common::Span<HostDeviceVector<bst_node_t>>,
++                                   const std::vector<RegTree*>&, common::Span<float const>,
++                                   std::size_t) {
++    LOG(FATAL) << "Lookahead is supported only by the CPU histogram updater";
++  }
++
+   /*!
+    * \brief determines whether updater has enough knowledge about a given dataset
+    *        to quickly update prediction cache its training data and performs the
+diff --git a/src/gbm/gbtree.cc b/src/gbm/gbtree.cc
+index 9ff4abb..2d38cfe 100644
+--- a/src/gbm/gbtree.cc
++++ b/src/gbm/gbtree.cc
+@@ -224,6 +224,17 @@ void GBTree::DoBoost(DMatrix* p_fmat, linalg::Matrix<GradientPair>* in_gpair,
+   // The node position for each row, 1 HDV for each tree in the forest.  Note that the
+   // position is negated if the row is sampled out.
+   std::vector<HostDeviceVector<bst_node_t>> node_position;
++  bool use_lookahead = tree_param_.hist_lookahead_depth > 1 || tree_param_.hist_split_score != 0;
++  if (use_lookahead) {
++    CHECK(!model_.learner_model_param->IsVectorLeaf() && n_groups == 1 &&
++          model_.param.num_parallel_tree == 1 && ctx_->IsCPU())
++        << "Lookahead requires single-output CPU trees";
++    if (tree_param_.hist_split_score != 0) {
++      Json objective{Object{}};
++      obj->SaveConfig(&objective);
++      CHECK_EQ(get<String>(objective["name"]), "reg:absoluteerror");
++    }
++  }
+ 
+   if (model_.learner_model_param->IsVectorLeaf()) {
+     TreesOneGroup ret;
+@@ -237,7 +248,8 @@ void GBTree::DoBoost(DMatrix* p_fmat, linalg::Matrix<GradientPair>* in_gpair,
+     }
+   } else if (model_.learner_model_param->OutputLength() == 1u) {
+     TreesOneGroup ret;
+-    BoostNewTrees(in_gpair, p_fmat, 0, &node_position, &ret);
++    BoostNewTrees(in_gpair, p_fmat, 0, &node_position, &ret,
++                  use_lookahead ? &predt->predictions : nullptr);
+     UpdateTreeLeaf(p_fmat, predt->predictions, obj, 0, node_position, &ret);
+     const size_t num_new_trees = ret.size();
+     new_trees.push_back(std::move(ret));
+@@ -275,7 +287,7 @@ void GBTree::DoBoost(DMatrix* p_fmat, linalg::Matrix<GradientPair>* in_gpair,
+ 
+ void GBTree::BoostNewTrees(linalg::Matrix<GradientPair>* gpair, DMatrix* p_fmat, int bst_group,
+                            std::vector<HostDeviceVector<bst_node_t>>* out_position,
+-                           TreesOneGroup* ret) {
++                           TreesOneGroup* ret, HostDeviceVector<float> const* lookahead_predictions) {
+   std::vector<RegTree*> new_trees;
+   ret->clear();
+   // create the trees
+@@ -326,8 +338,13 @@ void GBTree::BoostNewTrees(linalg::Matrix<GradientPair>* gpair, DMatrix* p_fmat,
+   auto lr = tree_param_.learning_rate;
+   tree_param_.learning_rate /= static_cast<float>(new_trees.size());
+   for (auto& up : updaters_) {
+-    up->Update(&tree_param_, gpair, p_fmat,
+-               common::Span<HostDeviceVector<bst_node_t>>{*out_position}, new_trees);
++    auto position = common::Span<HostDeviceVector<bst_node_t>>{*out_position};
++    if (lookahead_predictions) {
++      up->UpdateWithLookahead(&tree_param_, gpair, p_fmat, position, new_trees,
++                              lookahead_predictions->ConstHostSpan(), model_.trees.size());
++    } else {
++      up->Update(&tree_param_, gpair, p_fmat, position, new_trees);
++    }
+   }
+   tree_param_.learning_rate = lr;
+ }
+diff --git a/src/gbm/gbtree.h b/src/gbm/gbtree.h
+index d6ed851..93958ef 100644
+--- a/src/gbm/gbtree.h
++++ b/src/gbm/gbtree.h
+@@ -326,7 +326,8 @@ class GBTree : public GradientBooster {
+  protected:
+   void BoostNewTrees(linalg::Matrix<GradientPair>* gpair, DMatrix* p_fmat, int bst_group,
+                      std::vector<HostDeviceVector<bst_node_t>>* out_position,
+-                     std::vector<std::unique_ptr<RegTree>>* ret);
++                     std::vector<std::unique_ptr<RegTree>>* ret,
++                     HostDeviceVector<float> const* lookahead_predictions = nullptr);
+ 
+   [[nodiscard]] std::unique_ptr<Predictor> const& GetPredictor(
+       bool is_training, HostDeviceVector<float> const* out_pred = nullptr,
+diff --git a/src/tree/param.h b/src/tree/param.h
+index 5f32a78..afb486f 100644
+--- a/src/tree/param.h
++++ b/src/tree/param.h
+@@ -26,6 +26,9 @@ namespace tree {
+ 
+ /*! \brief training parameters for regression tree */
+ struct TrainParam : public XGBoostParameter<TrainParam> {
++  int hist_lookahead_depth;
++  int hist_lookahead_node_budget;
++  int hist_split_score;
+   // learning step size for a time
+   float learning_rate;
+   // minimum loss change required for a split
+@@ -86,6 +89,13 @@ struct TrainParam : public XGBoostParameter<TrainParam> {
+ 
+   // declare the parameters
+   DMLC_DECLARE_PARAMETER(TrainParam) {
++    DMLC_DECLARE_FIELD(hist_lookahead_depth).set_default(1).set_lower_bound(1)
++        .describe("Root lookahead horizon for experimental CPU histogram training.");
++    DMLC_DECLARE_FIELD(hist_lookahead_node_budget).set_default(256).set_lower_bound(1)
++        .describe("Maximum temporary node evaluations per tree during lookahead.");
++    DMLC_DECLARE_FIELD(hist_split_score).set_default(0)
++        .add_enum("native", 0).add_enum("exact_mae", 1)
++        .describe("Experimental CPU histogram split score.");
+     DMLC_DECLARE_FIELD(learning_rate)
+         .set_lower_bound(0.0f)
+         .set_default(0.3f)
+diff --git a/src/tree/updater_quantile_hist.cc b/src/tree/updater_quantile_hist.cc
+index ced2777..cce3062 100644
+--- a/src/tree/updater_quantile_hist.cc
++++ b/src/tree/updater_quantile_hist.cc
+@@ -29,6 +29,7 @@
+ #include "hist/expand_entry.h"               // for MultiExpandEntry, CPUExpandEntry
+ #include "hist/hist_cache.h"                 // for BoundedHistCollection
+ #include "hist/histogram.h"                  // for MultiHistogramBuilder
++#include "hist/lookahead.h"
+ #include "hist/param.h"                      // for HistMakerTrainParam
+ #include "hist/sampler.h"                    // for SampleGradient
+ #include "param.h"                           // for TrainParam, GradStats
+@@ -479,6 +480,8 @@ class QuantileHistMaker : public TreeUpdater {
+   common::Monitor monitor_;
+   ObjInfo const *task_{nullptr};
+   HistMakerTrainParam hist_param_;
++  std::unique_ptr<LookaheadBuilder> lookahead_;
++  bool used_lookahead_{false};
+ 
+  public:
+   explicit QuantileHistMaker(Context const *ctx, ObjInfo const *task)
+@@ -492,13 +495,46 @@ class QuantileHistMaker : public TreeUpdater {
+   void SaveConfig(Json *p_out) const override {
+     auto &out = *p_out;
+     out["hist_train_param"] = ToJson(hist_param_);
++    if (lookahead_) {
++      auto const &stats = lookahead_->stats;
++      Json report{Object{}};
++      report["trees"] = Integer{static_cast<std::int64_t>(stats.trees)};
++      report["max_lookahead_depth"] = Integer{static_cast<std::int64_t>(stats.max_depth)};
++      report["temporary_node_evaluations"] = Integer{static_cast<std::int64_t>(stats.evaluated)};
++      report["budget_hits"] = Integer{static_cast<std::int64_t>(stats.hits)};
++      out["hist_lookahead_stats"] = std::move(report);
++    }
+   }
+ 
+   [[nodiscard]] char const *Name() const override { return "grow_quantile_histmaker"; }
+ 
++  void UpdateWithLookahead(TrainParam const *param, linalg::Matrix<GradientPair> *gpair,
++                           DMatrix *data, common::Span<HostDeviceVector<bst_node_t>> position,
++                           std::vector<RegTree *> const &trees,
++                           common::Span<float const> prediction, std::size_t round) override {
++    auto const &info = data->Info();
++    CHECK(!collective::IsDistributed() && data->SingleColBlock() && !info.IsColumnSplit() &&
++          info.weights_.Empty() && param->subsample == 1.0f &&
++          param->colsample_bytree == 1.0f && param->colsample_bylevel == 1.0f &&
++          param->colsample_bynode == 1.0f && param->monotone_constraints.empty() &&
++          param->interaction_constraints.empty())
++        << "Lookahead requires in-memory, unweighted, unsampled data without feature constraints";
++    auto types = info.feature_types.ConstHostSpan();
++    CHECK(std::none_of(types.begin(), types.end(), [](FeatureType type) {
++      return type == FeatureType::kCategorical;
++    })) << "Lookahead supports numerical split features";
++    CHECK(param->max_depth > 0 || param->max_leaves > 0);
++    if (!lookahead_) lookahead_ = std::make_unique<LookaheadBuilder>();
++    used_lookahead_ = true;
++    lookahead_->Build(ctx_, data, gpair->HostView(), *param, prediction, param->hist_split_score != 0,
++                      param->hist_lookahead_depth, param->hist_lookahead_node_budget, round,
++                      trees.front(), &position[0]);
++  }
++
+   void Update(TrainParam const *param, linalg::Matrix<GradientPair> *gpair, DMatrix *p_fmat,
+               common::Span<HostDeviceVector<bst_node_t>> out_position,
+               const std::vector<RegTree *> &trees) override {
++    used_lookahead_ = false;
+     if (!column_sampler_) {
+       column_sampler_ = common::MakeColumnSampler(ctx_);
+     }
+@@ -550,6 +586,7 @@ class QuantileHistMaker : public TreeUpdater {
+   }
+ 
+   bool UpdatePredictionCache(const DMatrix *data, linalg::MatrixView<float> out_preds) override {
++    if (used_lookahead_) return lookahead_->UpdatePredictionCache(data, out_preds);
+     if (out_preds.Shape(1) > 1) {
+       CHECK(p_mtimpl_);
+       return p_mtimpl_->UpdatePredictionCache(data, out_preds);
+diff --git a/src/tree/hist/lookahead.h b/src/tree/hist/lookahead.h
+new file mode 100644
+--- /dev/null
++++ b/src/tree/hist/lookahead.h
+@@ -0,0 +1,395 @@
++// Bounded lookahead for single-output CPU histogram trees.
++#pragma once
++
++#include <algorithm>
++#include <cmath>
++#include <limits>
++#include <memory>
++#include <numeric>
++#include <queue>
++#include <utility>
++#include <vector>
++
++#include "../../data/gradient_index.h"
++#include "../param.h"
++#include "xgboost/tree_model.h"
++
++namespace xgboost::tree {
++class LookaheadBuilder {
++  using Rows = std::vector<std::size_t>;
++  struct Cut {
++    bst_feature_t feature{};
++    bst_bin_t boundary{};
++    float threshold{};
++    bool missing_left{};
++    double gain{};
++    GradStats left, right;
++  };
++  struct Plan {
++    Cut cut;
++    double gain;
++    std::shared_ptr<Plan const> left, right;
++  };
++  // Index zero represents an unsplit leaf. Other indices count added leaves.
++  using Plans = std::vector<std::shared_ptr<Plan const>>;
++  using Gradient = linalg::MatrixView<GradientPair const>;
++
++  // Sorted residual ranks grouped into small blocks. Moving an observation is O(1).
++  // A median and its absolute deviation require only a block and rank scan.
++  class AbsoluteLoss {
++    static constexpr std::size_t kBlock = 128;
++    std::vector<int> count_, blocks_;
++    std::vector<double> sums_;
++    int size_{0};
++    double total_{0};
++
++   public:
++    explicit AbsoluteLoss(std::size_t n)
++        : count_(n), blocks_((n + kBlock - 1) / kBlock), sums_(blocks_.size()) {}
++
++    void Move(std::size_t rank, double residual, int sign) {
++      count_[rank] += sign;
++      blocks_[rank / kBlock] += sign;
++      sums_[rank / kBlock] += sign * residual;
++      total_ += sign * residual;
++      size_ += sign;
++    }
++
++    double Loss(std::vector<double> const& sorted) const {
++      if (size_ == 0) return 0.0;
++      int target = (size_ + 1) / 2;
++      int lower = 0;
++      double low_sum = 0;
++      std::size_t block = 0;
++      while (lower + blocks_[block] < target) {
++        lower += blocks_[block];
++        low_sum += sums_[block++];
++      }
++      for (std::size_t rank = block * kBlock; rank < count_.size(); ++rank) {
++        lower += count_[rank];
++        low_sum += count_[rank] * sorted[rank];
++        if (lower == target) {
++          return total_ - 2.0 * low_sum + (2.0 * lower - size_) * sorted[rank];
++        }
++      }
++      LOG(FATAL) << "Invalid residual rank while scoring an MAE split";
++      return 0.0;
++    }
++  };
++
++  DMatrix const* data_{nullptr};
++  RegTree const* tree_{nullptr};
++  std::vector<bst_bin_t> bins_;
++  std::vector<bst_node_t> positions_;
++  std::vector<bst_bin_t> offsets_;
++  std::vector<float> cuts_, minima_;
++  Rows rank_;
++  std::vector<double> residual_;
++  std::size_t n_{0}, features_{0};
++  TrainParam const* param_{nullptr};
++  common::Span<GradientPair const> gradient_;
++  bool exact_{false};
++  int budget_{0}, evaluations_{0};
++  bool exhausted_{false};
++  std::size_t round_{0};
++  bst_node_t leaves_{1};
++
++  static double Gain(std::shared_ptr<Plan const> const& plan) { return plan ? plan->gain : 0.0; }
++  double Epsilon() const { return exact_ ? 1e-12 : kRtEps; }
++
++  void InitBins(Context const* ctx, DMatrix* data, TrainParam const& param) {
++    if (data == data_) return;
++    n_ = data->Info().num_row_;
++    features_ = data->Info().num_col_;
++    bins_.resize(n_ * features_);
++    int pages = 0;
++    for (auto const& page : data->GetBatches<GHistIndexMatrix>(
++             ctx, BatchParam{param.max_bin, param.sparse_threshold})) {
++      CHECK_EQ(++pages, 1) << "Lookahead requires a single in-memory histogram page";
++      offsets_.assign(page.cut.Ptrs().begin(), page.cut.Ptrs().end());
++      cuts_ = page.cut.Values();
++      minima_ = page.cut.MinValues();
++      for (std::size_t f = 0; f < features_; ++f) {
++        for (std::size_t r = 0; r < n_; ++r) {
++          bins_[f * n_ + r] = page.GetGindex(r, f);
++        }
++      }
++    }
++    CHECK_EQ(pages, 1);
++    data_ = data;
++  }
++
++  std::vector<Cut> Score(Rows const& rows) const {
++    GradStats total;
++    for (auto row : rows) total.Add(gradient_[row]);
++    std::vector<Cut> cuts;
++    if (rows.size() < 2 || total.GetHess() < 2.0 * param_->min_child_weight) return cuts;
++    AbsoluteLoss parent(exact_ ? n_ : 0);
++    if (exact_) {
++      for (auto row : rows) parent.Move(rank_[row], residual_[rank_[row]], 1);
++    }
++    double parent_loss = exact_ ? parent.Loss(residual_) : CalcGain(*param_, total);
++    for (std::size_t f = 0; f < features_; ++f) {
++      auto first = offsets_[f], end = offsets_[f + 1];
++      auto width = end - first;
++      if (width == 0) continue;
++      std::vector<Rows> groups(width + 1);
++      for (auto row : rows) {
++        auto bin = bins_[f * n_ + row];
++        groups[bin < 0 ? width : bin - first].push_back(row);
++      }
++      for (bool missing_left : {false, true}) {
++        if (missing_left && groups.back().empty()) continue;
++        AbsoluteLoss left_loss(exact_ ? n_ : 0), right_loss = parent;
++        GradStats left;
++        auto move = [&](Rows const& moving) {
++          for (auto row : moving) {
++            left.Add(gradient_[row]);
++            if (exact_) {
++              auto rank = rank_[row];
++              left_loss.Move(rank, residual_[rank], 1);
++              right_loss.Move(rank, residual_[rank], -1);
++            }
++          }
++        };
++        if (missing_left) move(groups.back());
++        std::vector<Cut> direction;
++        for (bst_bin_t k = 0; k <= width; ++k) {
++          if (k > 0) move(groups[k - 1]);
++          if ((!missing_left && k == 0) || (missing_left && k == width)) continue;
++          if (exact_ && k > 0 && groups[k - 1].empty()) continue;
++          GradStats right;
++          right.SetSubstract(total, left);
++          if (left.GetHess() <= 0 || right.GetHess() <= 0 ||
++              left.GetHess() < param_->min_child_weight || right.GetHess() < param_->min_child_weight) {
++            continue;
++          }
++          double gain = exact_ ? parent_loss - left_loss.Loss(residual_) - right_loss.Loss(residual_)
++                               : static_cast<float>(CalcGain(*param_, left) +
++                                                    CalcGain(*param_, right) - parent_loss);
++          auto threshold = k == 0 ? minima_[f] : cuts_[first + k - 1];
++          direction.push_back({static_cast<bst_feature_t>(f), first + k, threshold, missing_left,
++                               gain - param_->min_split_loss, left, right});
++        }
++        if (!exact_ && missing_left) std::reverse(direction.begin(), direction.end());
++        cuts.insert(cuts.end(), direction.begin(), direction.end());
++      }
++    }
++    std::stable_sort(cuts.begin(), cuts.end(), [&](Cut const& a, Cut const& b) {
++      if (a.gain != b.gain) return a.gain > b.gain;
++      if (a.feature != b.feature) return a.feature < b.feature;
++      if (exact_ && a.boundary != b.boundary) return a.boundary < b.boundary;
++      return false;
++    });
++    return cuts;
++  }
++
++  std::pair<Rows, Rows> Partition(Rows const& rows, Cut const& cut) const {
++    std::pair<Rows, Rows> result;
++    for (auto row : rows) {
++      auto bin = bins_[cut.feature * n_ + row];
++      auto& side = (bin < 0 ? cut.missing_left : bin < cut.boundary) ? result.first : result.second;
++      side.push_back(row);
++    }
++    return result;
++  }
++
++  std::vector<Cut> Shortlist(std::vector<Cut> const& cuts, bool root) const {
++    auto keep = std::min<std::size_t>(4, cuts.size());
++    std::vector<Cut> result(cuts.begin(), cuts.begin() + keep);
++    if (!root) return result;
++    std::vector<Cut const*> first(features_, nullptr);
++    for (auto const& cut : cuts) if (!first[cut.feature]) first[cut.feature] = &cut;
++    for (auto const& cut : result) first[cut.feature] = nullptr;
++    for (std::size_t i = 0; i < features_ && result.size() < keep + 8; ++i) {
++      auto ptr = first[(i + 8 * round_) % features_];
++      if (ptr) result.push_back(*ptr);
++    }
++    return result;
++  }
++
++  Plans Search(Rows const& rows, int depth, int leaf_cap, std::vector<Cut> const* root = nullptr) {
++    Plans plans(1);
++    if (depth <= 0 || leaf_cap <= 1 || rows.size() < 2) return plans;
++    std::vector<Cut> local;
++    if (!root) {
++      if (evaluations_ >= budget_) {
++        exhausted_ = true;
++        return plans;
++      }
++      ++evaluations_;
++      local = Score(rows);
++    }
++    auto const& cuts = root ? *root : local;
++    if (cuts.empty()) return plans;
++    if (depth == 1 || leaf_cap == 2) {
++      if (cuts.front().gain > Epsilon()) {
++        plans.push_back(std::make_shared<Plan>(Plan{cuts.front(), cuts.front().gain, {}, {}}));
++      }
++      return plans;
++    }
++    for (auto const& cut : Shortlist(cuts, root != nullptr)) {
++      auto left_right = Partition(rows, cut);
++      auto l = Search(left_right.first, depth - 1, leaf_cap - 1);
++      auto r = Search(left_right.second, depth - 1, leaf_cap - 1);
++      for (std::size_t i = 0; i < l.size(); ++i) {
++        if (i && !l[i]) continue;
++        for (std::size_t j = 0; j < r.size() && i + j + 1 < static_cast<std::size_t>(leaf_cap); ++j) {
++          if (j && !r[j]) continue;
++          auto gain = cut.gain + Gain(l[i]) + Gain(r[j]);
++          auto spent = i + j + 1;
++          if (gain <= Epsilon()) continue;
++          if (plans.size() <= spent) plans.resize(spent + 1);
++          if (gain > Gain(plans[spent]) + Epsilon()) {
++            plans[spent] = std::make_shared<Plan>(Plan{cut, gain, l[i], r[j]});
++          }
++        }
++      }
++    }
++    return plans;
++  }
++
++  struct Frontier {
++    bst_node_t id;
++    int depth;
++    Rows rows;
++  };
++
++  void Commit(RegTree* tree, Frontier leaf, std::shared_ptr<Plan const> const& plan,
++              std::vector<Frontier>* frontier, int* reached) {
++    if (!plan) {
++      frontier->push_back(std::move(leaf));
++      return;
++    }
++    auto const& cut = plan->cut;
++    auto [left, right] = Partition(leaf.rows, cut);
++    auto weight = [&](GradStats const& s) { return CalcWeight(*param_, s.GetGrad(), s.GetHess()); };
++    GradStats total = cut.left;
++    total.Add(cut.right);
++    tree->ExpandNode(leaf.id, cut.feature, cut.threshold, cut.missing_left, weight(total),
++                     param_->learning_rate * weight(cut.left), param_->learning_rate * weight(cut.right),
++                     cut.gain + param_->min_split_loss, total.GetHess(), cut.left.GetHess(), cut.right.GetHess());
++    ++leaves_;
++    *reached = std::max(*reached, leaf.depth + 1);
++    Commit(tree, {tree->LeftChild(leaf.id), leaf.depth + 1, std::move(left)}, plan->left, frontier, reached);
++    Commit(tree, {tree->RightChild(leaf.id), leaf.depth + 1, std::move(right)}, plan->right, frontier, reached);
++  }
++
++ public:
++  struct Statistics {
++    int max_depth{0};
++    std::size_t evaluated{0}, hits{0}, trees{0};
++  } stats;
++
++  void Build(Context const* ctx, DMatrix* data, Gradient gradient, TrainParam const& param,
++             common::Span<float const> predictions, bool exact, int depth, int budget,
++             std::size_t round, RegTree* tree, HostDeviceVector<bst_node_t>* out) {
++    InitBins(ctx, data, param);
++    CHECK_GT(n_, 0);
++    CHECK_GT(features_, 0);
++    tree_ = tree;
++    param_ = &param;
++    gradient_ = gradient.Values();
++    exact_ = exact;
++    round_ = round;
++    budget_ = budget;
++    evaluations_ = 0;
++    exhausted_ = false;
++    leaves_ = 1;
++    Rows rows(n_);
++    std::iota(rows.begin(), rows.end(), 0);
++    GradStats root_stats;
++    for (auto row : rows) root_stats.Add(gradient_[row]);
++    auto root_weight = CalcWeight(param, root_stats.GetGrad(), root_stats.GetHess());
++    tree->Stat(RegTree::kRoot).sum_hess = root_stats.GetHess();
++    tree->Stat(RegTree::kRoot).base_weight = root_weight;
++    (*tree)[RegTree::kRoot].SetLeaf(param.learning_rate * root_weight);
++    if (exact_) {
++      CHECK_EQ(predictions.size(), n_);
++      auto label = data->Info().labels.HostView();
++      CHECK_EQ(label.Size(), n_);
++      std::vector<double> unsorted(n_);
++      Rows order = rows;
++      for (auto i : rows) unsorted[i] = static_cast<double>(label(i, 0)) - predictions[i];
++      std::stable_sort(order.begin(), order.end(), [&](auto a, auto b) { return unsorted[a] < unsorted[b]; });
++      rank_.resize(n_);
++      residual_.resize(n_);
++      for (auto i : rows) {
++        rank_[order[i]] = i;
++        residual_[i] = unsorted[order[i]];
++      }
++    }
++    auto root = Score(rows);
++    auto cap = param.max_leaves > 0 ? param.max_leaves : static_cast<int>(n_);
++    depth = std::min(depth, cap - 1);
++    if (param.max_depth > 0) depth = std::min(depth, param.max_depth);
++    std::shared_ptr<Plan const> best;
++    for (int h = 1; h <= depth; ++h) {
++      // Retain the shallower incumbent if the next horizon exhausts the budget.
++      auto plans = Search(rows, h, cap, &root);
++      for (auto const& plan : plans) {
++        if (Gain(plan) > Gain(best) + Epsilon()) best = plan;
++      }
++      if (exhausted_) break;
++    }
++
++    std::vector<Frontier> frontier;
++    int reached = 0;
++    Commit(tree, {0, 0, std::move(rows)}, best, &frontier, &reached);
++    stats.max_depth = std::max(stats.max_depth, reached);
++    stats.evaluated += evaluations_;
++    stats.hits += exhausted_;
++    ++stats.trees;
++
++    struct Scheduled { Frontier leaf; Cut cut; };
++    auto precedes = [&](Scheduled const& a, Scheduled const& b) {
++      if (param.grow_policy == TrainParam::kLossGuide && a.cut.gain != b.cut.gain) return a.cut.gain < b.cut.gain;
++      if (param.grow_policy == TrainParam::kDepthWise && a.leaf.depth != b.leaf.depth) return a.leaf.depth > b.leaf.depth;
++      return a.leaf.id > b.leaf.id;
++    };
++    std::priority_queue<Scheduled, std::vector<Scheduled>, decltype(precedes)> queue(precedes);
++    auto finalize = [&](Frontier const& leaf) { for (auto row : leaf.rows) positions_[row] = leaf.id; };
++    auto schedule = [&](Frontier leaf) {
++      if (leaves_ < cap && (param.max_depth == 0 || leaf.depth < param.max_depth)) {
++        auto cuts = leaf.id == 0 ? root : Score(leaf.rows);
++        if (!cuts.empty() && cuts.front().gain > Epsilon()) {
++          queue.push({std::move(leaf), cuts.front()});
++          return;
++        }
++      }
++      finalize(leaf);
++    };
++    positions_.resize(n_);
++    for (auto& leaf : frontier) schedule(std::move(leaf));
++    while (!queue.empty()) {
++      auto next = queue.top();
++      queue.pop();
++      if (leaves_ >= cap) {
++        finalize(next.leaf);
++        continue;
++      }
++      frontier.clear();
++      auto plan = std::make_shared<Plan>(Plan{next.cut, next.cut.gain, {}, {}});
++      Commit(tree, std::move(next.leaf), plan, &frontier, &reached);
++      for (auto& leaf : frontier) schedule(std::move(leaf));
++    }
++    if ((*tree)[RegTree::kRoot].IsLeaf()) {
++      GradStats root_stats;
++      for (auto const& pair : gradient_) root_stats.Add(pair);
++      auto weight = CalcWeight(param, root_stats.GetGrad(), root_stats.GetHess());
++      tree->Stat(RegTree::kRoot).sum_hess = root_stats.GetHess();
++      tree->Stat(RegTree::kRoot).base_weight = weight;
++      (*tree)[RegTree::kRoot].SetLeaf(param.learning_rate * weight);
++    }
++    out->HostVector() = positions_;
++  }
++
++  bool UpdatePredictionCache(DMatrix const* data, linalg::MatrixView<float> prediction) const {
++    if (data != data_ || !tree_) return false;
++    for (std::size_t i = 0; i < positions_.size(); ++i) {
++      prediction(i, 0) += (*tree_)[positions_[i]].LeafValue();
++    }
++    return true;
++  }
++};
++}  // namespace xgboost::tree

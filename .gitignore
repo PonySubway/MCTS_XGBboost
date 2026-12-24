@@ -1,0 +1,8 @@
+/work/
+/upstream/
+/build/
+/dist/
+/site/
+*.whl
+*.ubj
+__pycache__/
